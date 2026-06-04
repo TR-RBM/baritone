@@ -117,8 +117,11 @@ public class ExecutionControlCommands {
             @Override
             public void execute(String label, IArgConsumer args) throws CommandException {
                 args.requireMax(0);
+                // the builder pauses itself when it runs out of materials; that's a separate state from a manual
+                // `pause`, so treat resuming it as valid even if the user never typed `pause`.
+                boolean builderWasPaused = baritone.getBuilderProcess().isPaused();
                 baritone.getBuilderProcess().resume();
-                if (!paused[0]) {
+                if (!paused[0] && !builderWasPaused) {
                     throw new CommandInvalidStateException("Not paused");
                 }
                 paused[0] = false;

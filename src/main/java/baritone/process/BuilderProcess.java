@@ -46,6 +46,7 @@ import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.Vec3i;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.util.Tuple;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.item.BlockItem;
@@ -91,6 +92,17 @@ public final class BuilderProcess extends BaritoneProcessHelper implements IBuil
     private int numRepeats;
     private List<BlockState> approxPlaceable;
     public int stopAtHeight = 0;
+    // positions we've given up on (impossible/unreachable even with materials); excluded from goals and from
+    // the completion check, reported when the build finishes. Cleared on resume so a manual retry re-tests them.
+    private final HashSet<BetterBlockPos> unreachable = new HashSet<>();
+    // the schematic blocks we currently have none of anywhere in the inventory (filled in by assemble)
+    private Map<BlockState, Integer> missingMaterials = new HashMap<>();
+    // consecutive ticks spent failing to path to the next build target
+    private int calcFailedTicks;
+    // why we're currently paused (for status/messaging); null when not waiting for materials
+    private String pauseReason;
+    // last wait message we printed, so we don't spam chat every tick
+    private String lastWaitMessage;
 
     public BuilderProcess(Baritone baritone) {
         super(baritone);
@@ -156,10 +168,21 @@ public final class BuilderProcess extends BaritoneProcessHelper implements IBuil
         this.numRepeats = 0;
         this.observedCompleted = new LongOpenHashSet();
         this.incorrectPositions = null;
+        this.unreachable.clear();
+        this.missingMaterials = new HashMap<>();
+        this.calcFailedTicks = 0;
+        this.pauseReason = null;
+        this.lastWaitMessage = null;
     }
 
     public void resume() {
         paused = false;
+        pauseReason = null;
+        lastWaitMessage = null;
+        calcFailedTicks = 0;
+        // re-test everything we'd given up on: the player may have gathered the missing materials / scaffolding
+        unreachable.clear();
+        incorrectPositions = null;
     }
 
     public void pause() {
@@ -511,9 +534,12 @@ public final class BuilderProcess extends BaritoneProcessHelper implements IBuil
             int max = Baritone.settings().buildRepeatCount.value;
             numRepeats++;
             if (repeat.equals(new Vec3i(0, 0, 0)) || (max != -1 && numRepeats >= max)) {
-                logDirect("Done building");
+                String doneMsg = unreachable.isEmpty()
+                        ? "Done building"
+                        : String.format("Done building, except %d block(s) that were impossible or unreachable", unreachable.size());
+                logDirect(doneMsg);
                 if (Baritone.settings().notificationOnBuildFinished.value) {
-                    logNotification("Done building", false);
+                    logNotification(doneMsg, false);
                 }
                 onLostControl();
                 return null;
@@ -548,6 +574,7 @@ public final class BuilderProcess extends BaritoneProcessHelper implements IBuil
             if (ctx.isLookingAt(pos) || ctx.playerRotations().isReallyCloseTo(rot)) {
                 baritone.getInputOverrideHandler().setInputForceState(Input.CLICK_LEFT, true);
             }
+            calcFailedTicks = 0; // breaking within reach: we're making progress, not stuck
             return new PathingCommand(null, PathingCommandType.CANCEL_AND_SET_GOAL);
         }
         List<BlockState> desirableOnHotbar = new ArrayList<>();
@@ -560,6 +587,7 @@ public final class BuilderProcess extends BaritoneProcessHelper implements IBuil
             if ((ctx.isLookingAt(toPlace.get().placeAgainst) && ((BlockHitResult) ctx.objectMouseOver()).getDirection().equals(toPlace.get().side)) || ctx.playerRotations().isReallyCloseTo(rot)) {
                 baritone.getInputOverrideHandler().setInputForceState(Input.CLICK_RIGHT, true);
             }
+            calcFailedTicks = 0; // placing within reach: we're making progress, not stuck
             return new PathingCommand(null, PathingCommandType.CANCEL_AND_SET_GOAL);
         }
 
@@ -595,17 +623,104 @@ public final class BuilderProcess extends BaritoneProcessHelper implements IBuil
         if (goal == null) {
             goal = assemble(bcc, approxPlaceable, true); // we're far away, so assume that we have our whole inventory to recalculate placeable properly
             if (goal == null) {
+                // nothing is actionable: everything left is either missing materials or genuinely impossible
+                // (impossible positions have already been moved into `unreachable` by assemble())
+                if (Baritone.settings().buildWaitForMaterials.value && !missingMaterials.isEmpty()) {
+                    // recoverable: we just need to gather the listed blocks. hold and wait for the player.
+                    return waitForMaterials(structureShortageMessage());
+                }
                 if (Baritone.settings().skipFailedLayers.value && Baritone.settings().buildInLayers.value && layer * Baritone.settings().layerHeight.value < realSchematic.heightY()) {
                     logDirect("Skipping layer that I cannot construct! Layer #" + layer);
                     layer++;
                     return onTick(calcFailed, isSafeToCancel, recursions + 1);
+                }
+                if (Baritone.settings().buildWaitForMaterials.value) {
+                    // not a material shortage and not skippable, but the user opted into waiting rather than bailing
+                    return waitForMaterials("unable to proceed");
                 }
                 logDirect("Unable to do it. Pausing. resume to resume, cancel to cancel");
                 paused = true;
                 return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
             }
         }
+        // we have something to build, but can we actually path to it?
+        if (calcFailed) {
+            calcFailedTicks++;
+        } else {
+            calcFailedTicks = 0;
+        }
+        if (calcFailedTicks > Baritone.settings().buildReachFailTimeoutTicks.value) {
+            calcFailedTicks = 0;
+            if (Baritone.settings().buildWaitForMaterials.value && Baritone.settings().allowPlace.value && !bcc.hasThrowaway) {
+                // we can't reach the next build spot and we have no scaffolding blocks; almost certainly we just
+                // need throwaway blocks to bridge/pillar there. wait for the player to bring some.
+                return waitForMaterials(throwawayShortageMessage());
+            }
+            // we could scaffold but still can't get there (or placing is off): these targets are out of reach.
+            // give up on them, report, and carry on with the rest of the build.
+            blacklistUnreachableTargets(bcc);
+            return onTick(calcFailed, isSafeToCancel, recursions + 1);
+        }
         return new PathingCommandContext(goal, PathingCommandType.FORCE_REVALIDATE_GOAL_AND_PATH, bcc);
+    }
+
+    /**
+     * Enter the "waiting for materials" hold: keep all build progress, report what's needed (throttled so we
+     * don't spam chat), and hold position. The player gathers the materials and uses {@code resume} to continue.
+     */
+    private PathingCommand waitForMaterials(String message) {
+        paused = true;
+        pauseReason = message;
+        if (!message.equals(lastWaitMessage)) {
+            lastWaitMessage = message;
+            logDirect(message);
+            if (Baritone.settings().notificationOnBuildFinished.value) {
+                logNotification(message, false);
+            }
+        }
+        return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+    }
+
+    private String structureShortageMessage() {
+        StringBuilder sb = new StringBuilder("Out of materials. To finish I still need at least:\n");
+        sb.append(missingMaterials.entrySet().stream()
+                .map(e -> String.format("%sx %s", e.getValue(), BuiltInRegistries.BLOCK.getKey(e.getKey().getBlock()).getPath()))
+                .collect(Collectors.joining("\n")));
+        sb.append("\nGather them, then use resume to continue (or cancel to stop).");
+        return sb.toString();
+    }
+
+    private String throwawayShortageMessage() {
+        return "Out of scaffolding blocks. I need throwaway blocks (e.g. dirt or cobblestone, see the "
+                + "acceptableThrowawayItems setting) to bridge/pillar to the next build spot. Grab some, then "
+                + "use resume to continue (or cancel to stop).";
+    }
+
+    /**
+     * The next build target can't be reached even though we could place scaffolding. Move every currently
+     * actionable incorrect position out of the build set and into {@link #unreachable} so the build can finish
+     * everything it can actually get to. {@code resume} re-tests them in case the situation changed.
+     */
+    private void blacklistUnreachableTargets(BuilderCalculationContext bcc) {
+        List<BetterBlockPos> giveUp = new ArrayList<>();
+        for (BetterBlockPos pos : incorrectPositions) {
+            BlockState state = bcc.bsi.get0(pos);
+            BlockState desired = bcc.getSchematic(pos.x, pos.y, pos.z, state);
+            if (desired == null) {
+                continue;
+            }
+            boolean placeable = state.getBlock() instanceof AirBlock && containsBlockState(approxPlaceable, desired);
+            boolean breakable = !(state.getBlock() instanceof AirBlock) && !(state.getBlock() instanceof LiquidBlock);
+            if (placeable || breakable) {
+                giveUp.add(pos);
+            }
+        }
+        if (giveUp.isEmpty()) {
+            return;
+        }
+        unreachable.addAll(giveUp);
+        incorrectPositions.removeAll(giveUp);
+        logDirect(String.format("Couldn't reach %d block(s); skipping them and continuing the rest of the build.", giveUp.size()));
     }
 
     private boolean recalc(BuilderCalculationContext bcc) {
@@ -647,7 +762,7 @@ public final class BuilderProcess extends BaritoneProcessHelper implements IBuil
                         if (valid(bcc.bsi.get0(x, y, z), desired, false)) {
                             incorrectPositions.remove(pos);
                             observedCompleted.add(BetterBlockPos.longHash(pos));
-                        } else {
+                        } else if (!unreachable.contains(pos)) {
                             incorrectPositions.add(pos);
                             observedCompleted.remove(BetterBlockPos.longHash(pos));
                         }
@@ -668,6 +783,9 @@ public final class BuilderProcess extends BaritoneProcessHelper implements IBuil
                     BlockState current = bcc.bsi.get0(blockX, blockY, blockZ);
                     if (!schematic.inSchematic(x, y, z, current)) {
                         continue;
+                    }
+                    if (unreachable.contains(new BetterBlockPos(blockX, blockY, blockZ))) {
+                        continue; // we've already given up on this position; don't keep rescheduling it
                     }
                     if (bcc.bsi.worldContainsLoadedChunk(blockX, blockZ)) { // check if its in render distance, not if its in cache
                         // we can directly observe this block, it is in render distance
@@ -734,6 +852,17 @@ public final class BuilderProcess extends BaritoneProcessHelper implements IBuil
             }
         });
         incorrectPositions.removeAll(outOfBounds);
+        if (!flowingLiquids.isEmpty()) {
+            // pure flowing liquid: we can neither break it nor replace it. it's impossible, not a material
+            // shortage, so give up on these positions and let the rest of the build finish (reported at the end).
+            unreachable.addAll(flowingLiquids);
+            incorrectPositions.removeAll(flowingLiquids);
+        }
+        if (logMissing) {
+            // this call assumed the whole inventory, so `missing` is the set of blocks we have NONE of anywhere;
+            // remember it so a material-shortage pause can tell the player exactly what to gather.
+            this.missingMaterials = missing;
+        }
         List<Goal> toBreak = new ArrayList<>();
         breakable.forEach(pos -> toBreak.add(breakGoal(pos, bcc)));
         List<Goal> toPlace = new ArrayList<>();
@@ -748,18 +877,6 @@ public final class BuilderProcess extends BaritoneProcessHelper implements IBuil
             return new JankyGoalComposite(new GoalComposite(toPlace.toArray(new Goal[0])), new GoalComposite(toBreak.toArray(new Goal[0])));
         }
         if (toBreak.isEmpty()) {
-            if (logMissing && !missing.isEmpty()) {
-                logDirect("Missing materials for at least:");
-                logDirect(missing.entrySet().stream()
-                        .map(e -> String.format("%sx %s", e.getValue(), e.getKey()))
-                        .collect(Collectors.joining("\n")));
-            }
-            if (logMissing && !flowingLiquids.isEmpty()) {
-                logDirect("Unreplaceable liquids at at least:");
-                logDirect(flowingLiquids.stream()
-                        .map(p -> String.format("%s %s %s", p.x, p.y, p.z))
-                        .collect(Collectors.joining("\n")));
-            }
             return null;
         }
         return new GoalComposite(toBreak.toArray(new Goal[0]));
@@ -978,12 +1095,20 @@ public final class BuilderProcess extends BaritoneProcessHelper implements IBuil
         layer = Baritone.settings().startAtLayer.value;
         numRepeats = 0;
         paused = false;
+        pauseReason = null;
+        lastWaitMessage = null;
+        calcFailedTicks = 0;
+        unreachable.clear();
+        missingMaterials = new HashMap<>();
         observedCompleted = null;
     }
 
     @Override
     public String displayName0() {
-        return paused ? "Builder Paused" : "Building " + name;
+        if (paused) {
+            return pauseReason != null ? "Builder waiting (" + pauseReason + ")" : "Builder Paused";
+        }
+        return "Building " + name;
     }
 
     @Override

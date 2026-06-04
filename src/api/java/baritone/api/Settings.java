@@ -1028,6 +1028,23 @@ public final class Settings {
     public final Setting<Boolean> skipFailedLayers = new Setting<>(false);
 
     /**
+     * When the builder runs out of materials it needs (either schematic blocks it has none of, or throwaway
+     * blocks needed to scaffold/pillar to the next build spot), pause and wait instead of giving up. The build
+     * keeps all of its progress; gather the reported materials and use {@code resume} to continue. Blocks that
+     * are genuinely impossible to build (unreplaceable flowing liquids, out of bounds, unreachable even with
+     * materials) are reported and skipped rather than waited on, so the build still finishes everything it can.
+     */
+    public final Setting<Boolean> buildWaitForMaterials = new Setting<>(true);
+
+    /**
+     * How many consecutive ticks the builder may fail to path to its next build target before it decides that
+     * target is out of reach. If it has no throwaway blocks at that point (and {@link #allowPlace} is on) it
+     * assumes it simply cannot scaffold there and pauses for materials (see {@link #buildWaitForMaterials});
+     * otherwise it reports the unreachable blocks and continues with the rest of the build.
+     */
+    public final Setting<Integer> buildReachFailTimeoutTicks = new Setting<>(100);
+
+    /**
      * Only build the selected part of schematics
      */
     public final Setting<Boolean> buildOnlySelection = new Setting<>(false);
